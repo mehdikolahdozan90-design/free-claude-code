@@ -16,7 +16,7 @@ from free_claude_code.config.admin.credentials import CredentialSubmission
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.json_types import JsonValue
-from free_claude_code.providers.runtime.config import string_setting
+from free_claude_code.core.text import text_or
 
 REQUEST_TIMEOUT = 5.0
 MAX_CONCURRENCY = 8
@@ -56,7 +56,9 @@ def _bearer_headers(credential: str, _settings: Settings) -> dict[str, str]:
 def _anthropic_headers(credential: str, settings: Settings) -> dict[str, str]:
     from free_claude_code.providers.anthropic.headers import api_headers
 
-    return api_headers(credential, settings.anthropic_workspace_id)
+    return api_headers(
+        credential, settings.providers["anthropic"].options.get("workspace_id")
+    )
 
 
 def _rejects_api_error(*statuses: int) -> Callable[[int, JsonValue], bool]:
@@ -65,9 +67,7 @@ def _rejects_api_error(*statuses: int) -> Callable[[int, JsonValue], bool]:
         return (
             status in statuses
             and isinstance(payload, Mapping)
-            and bool(
-                payload.get("error") or payload.get("message") or payload.get("detail")
-            )
+            and any(payload.get(field) for field in ("error", "message", "detail"))
         )
 
     return rejects
@@ -304,10 +304,8 @@ async def _check_one(
     settings: Settings, key: str, probe: _Probe, credential: str
 ) -> CredentialCheck:
     descriptor = PROVIDER_CATALOG[probe.provider_id]
-    base = (
-        string_setting(settings, descriptor.base_url_attr)
-        or descriptor.default_base_url
-    )
+    provider = settings.providers[probe.provider_id]
+    base = text_or(provider.base_url, descriptor.default_base_url)
     if base != descriptor.default_base_url:
         return _unverified(
             key, "Key verification is unavailable for this custom endpoint."
@@ -322,7 +320,7 @@ async def _check_one(
     try:
         async with asyncio.timeout(REQUEST_TIMEOUT):
             async with httpx.AsyncClient(
-                proxy=string_setting(settings, descriptor.proxy_attr),
+                proxy=provider.proxy,
                 timeout=REQUEST_TIMEOUT,
                 follow_redirects=False,
             ) as client:
@@ -347,12 +345,14 @@ async def check_credentials(
             CredentialStatus.UNVERIFIED,
             "Automatic verification is unavailable for "
             + (
-                " and ".join(
-                    descriptor.display_name
-                    for descriptor in PROVIDER_CATALOG.values()
-                    if descriptor.credential_env == submission.key
+                text_or(
+                    " and ".join(
+                        descriptor.display_name
+                        for descriptor in PROVIDER_CATALOG.values()
+                        if descriptor.credential_env == submission.key
+                    ),
+                    "this provider",
                 )
-                or "this provider"
             )
             + ".",
             index,
@@ -379,5 +379,5 @@ async def check_credentials(
 
     async with asyncio.TaskGroup() as group:
         for _ in range(min(MAX_CONCURRENCY, len(entries))):
-            group.create_task(run())
+            _ = group.create_task(run())
     return tuple(results)
